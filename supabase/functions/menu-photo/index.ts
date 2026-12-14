@@ -12,11 +12,42 @@ async function openai(key:string,image:string,prompt:string){
   if(!res.ok){let code='';try{const j=await res.json();code=j?.error?.code||j?.error?.type||''}catch{}return {status:res.status,code}}
   const r=await res.json();return {items:clean(parse(r.choices?.[0]?.message?.content))};
 }
-async function gemini(key:string,image:string,prompt:string){
+let gmodel='';
+async function geminiModels(key:string){
+  const res=await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200',{headers:{'x-goog-api-key':key}});
+  if(!res.ok)return [];
+  const j=await res.json();
+  const ok=(j.models||[]).filter((m:any)=>(m.supportedGenerationMethods||[]).includes('generateContent')).map((m:any)=>String(m.name).replace(/^models\//,''));
+  const good=ok.filter((n:string)=>/^gemini-/.test(n)&&/flash/.test(n)&&!/(image|tts|audio|live|embedding|exp|preview|lite)/.test(n));
+  const ver=(n:string)=>parseFloat((n.match(/gemini-(\d+(\.\d+)?)/)||[])[1]||'0');
+  good.sort((a:string,b:string)=>ver(b)-ver(a)||a.length-b.length);
+  const rest=ok.filter((n:string)=>/^gemini-/.test(n)&&/flash/.test(n)&&!good.includes(n)&&!/(image|tts|audio|live|embedding)/.test(n));
+  console.log('menu-photo gemini models',good.slice(0,5),rest.slice(0,5));
+  return [...good,...rest];
+}
+async function geminiCall(key:string,model:string,image:string,prompt:string){
   const data=image.slice(image.indexOf(',')+1);
-  const res=await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',{method:'POST',headers:{'x-goog-api-key':key,'Content-Type':'application/json'},body:JSON.stringify({contents:[{parts:[{text:prompt},{inline_data:{mime_type:'image/jpeg',data}}]}],generationConfig:{responseMimeType:'application/json',maxOutputTokens:4000}})});
-  if(!res.ok){let code='';try{const j=await res.json();code=j?.error?.status||''}catch{}return {status:res.status,code}}
-  const r=await res.json();return {items:clean(parse(r.candidates?.[0]?.content?.parts?.map((p:any)=>p.text||'').join('')))};
+  return fetch('https://generativelanguage.googleapis.com/v1beta/models/'+model+':generateContent',{method:'POST',headers:{'x-goog-api-key':key,'Content-Type':'application/json'},body:JSON.stringify({contents:[{parts:[{text:prompt},{inline_data:{mime_type:'image/jpeg',data}}]}],generationConfig:{responseMimeType:'application/json',maxOutputTokens:8000}})});
+}
+async function gemini(key:string,image:string,prompt:string){
+  const candidates=[...(gmodel?[gmodel]:[]),'gemini-flash-latest'];
+  let res:Response|null=null,tried=new Set<string>();
+  for(let round=0;round<2;round++){
+    for(const m of candidates){
+      if(tried.has(m))continue;tried.add(m);
+      res=await geminiCall(key,m,image,prompt);
+      if(res.status!==404){if(res.ok)gmodel=m;break}
+      console.error('menu-photo gemini model not found',m);
+    }
+    if(res&&res.status!==404)break;
+    if(round===0)candidates.push(...(await geminiModels(key)).slice(0,4));
+  }
+  if(!res)return {status:0,code:'no_model'};
+  if(!res.ok){let code='',msg='';try{const j=await res.json();code=j?.error?.status||'';msg=j?.error?.message||''}catch{}console.error('menu-photo gemini error',res.status,code,msg.slice(0,300));return {status:res.status,code}}
+  const r=await res.json();
+  const text=r.candidates?.[0]?.content?.parts?.filter((p:any)=>!p.thought).map((p:any)=>p.text||'').join('');
+  console.log('menu-photo gemini ok',gmodel);
+  return {items:clean(parse(text))};
 }
 
 Deno.serve(async(req)=>{
