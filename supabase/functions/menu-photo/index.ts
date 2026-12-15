@@ -29,18 +29,27 @@ async function geminiCall(key:string,model:string,image:string,prompt:string){
   const data=image.slice(image.indexOf(',')+1);
   return fetch('https://generativelanguage.googleapis.com/v1beta/models/'+model+':generateContent',{method:'POST',headers:{'x-goog-api-key':key,'Content-Type':'application/json'},body:JSON.stringify({contents:[{parts:[{text:prompt},{inline_data:{mime_type:'image/jpeg',data}}]}],generationConfig:{responseMimeType:'application/json',maxOutputTokens:8000}})});
 }
+const sleep=(ms:number)=>new Promise(r=>setTimeout(r,ms));
 async function gemini(key:string,image:string,prompt:string){
-  const candidates=[...(gmodel?[gmodel]:[]),'gemini-flash-latest'];
-  let res:Response|null=null,tried=new Set<string>();
-  for(let round=0;round<2;round++){
-    for(const m of candidates){
-      if(tried.has(m))continue;tried.add(m);
-      res=await geminiCall(key,m,image,prompt);
-      if(res.status!==404){if(res.ok)gmodel=m;break}
-      console.error('menu-photo gemini model not found',m);
+  // Tenta o modelo que funcionou por último, depois o "flash" mais recente e outros disponíveis.
+  // 404 (modelo não existe) ou 429/5xx (ocupado) passam para o próximo modelo.
+  const list=[...(gmodel?[gmodel]:[]),'gemini-flash-latest'];let listed=false,res:Response|null=null,calls=0;
+  const tried=new Set<string>();
+  for(let i=0;i<list.length&&calls<6;i++){
+    const m=list[i];if(tried.has(m))continue;tried.add(m);
+    for(let attempt=0;attempt<2&&calls<6;attempt++){
+      calls++;res=await geminiCall(key,m,image,prompt);
+      if(res.ok){gmodel=m;break}
+      const busy=res.status===429||res.status>=500;
+      if(!busy&&res.status!==404)break;
+      let msg='';try{msg=(await res.clone().json())?.error?.message||''}catch{}
+      console.error('menu-photo gemini try',m,res.status,msg.slice(0,160));
+      if(res.status===404||attempt===1)break;
+      await sleep(1500);
     }
-    if(res&&res.status!==404)break;
-    if(round===0)candidates.push(...(await geminiModels(key)).slice(0,4));
+    if(res?.ok)break;
+    if(res&&res.status!==404&&res.status!==429&&res.status<500)break;
+    if(!listed&&i===list.length-1){listed=true;list.push(...(await geminiModels(key)).slice(0,6))}
   }
   if(!res)return {status:0,code:'no_model'};
   if(!res.ok){let code='',msg='';try{const j=await res.json();code=j?.error?.status||'';msg=j?.error?.message||''}catch{}console.error('menu-photo gemini error',res.status,code,msg.slice(0,300));return {status:res.status,code}}
@@ -78,6 +87,7 @@ Deno.serve(async(req)=>{
     if(st===401||st===403||cd==='invalid_api_key'||cd==='PERMISSION_DENIED')return fail('bad_key','A chave da IA configurada no servidor é inválida ou foi revogada.',JSON.stringify(last));
     if(cd==='insufficient_quota'||cd==='billing_not_active')return fail('no_credits','A conta da IA está sem créditos. Adicione créditos para voltar a estimar pela foto.',JSON.stringify(last));
     if(st===429||cd==='RESOURCE_EXHAUSTED')return fail('rate_limit','Limite de uso da IA atingido agora. Tente de novo em alguns minutos.',JSON.stringify(last));
+    if(st===503||cd==='UNAVAILABLE')return fail('busy','A IA do Google está sobrecarregada agora. Tente de novo em 1 ou 2 minutos.',JSON.stringify(last));
     return fail('ai_down','Serviço de IA indisponível agora. Tente de novo em instantes.',JSON.stringify(last));
   }catch(e){return fail('exception','Não foi possível analisar a foto. Tente novamente ou registre manualmente.',String(e))}
 });
